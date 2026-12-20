@@ -1,0 +1,326 @@
+# Copy this single file to .github/workflows/irl-windows.yml.
+# No checkout, third-party actions, repository secrets or uploads.
+name: IRL Windows guest smoke
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: 'Public HTTPS link to the Windows 0.10.4 hybrid ZIP (no credentials)'
+        required: true
+        type: string
+      sha256:
+        description: 'Studio-provided SHA-256 of that exact ZIP'
+        required: true
+        type: string
+permissions: {}
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download and verify the public guest release
+        env:
+          RELEASE_URL: ${{ inputs.zip_url }}
+          RELEASE_SHA: ${{ inputs.sha256 }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          if ($env:RELEASE_SHA -notmatch '^[a-fA-F0-9]{64}$') { throw 'Bad release digest.' }
+          $url = [Uri]$env:RELEASE_URL
+          $hosts = @('br-sweet-frog-bml0rq3p.storage.c-18.us-east-1.aws.neon.tech','itsreallyggs.com','www.itsreallyggs.com','github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','itch.io','itch.zone','w3g3a5v6.ssl.hwcdn.net')
+          if (!$url.IsAbsoluteUri -or $url.Scheme -ne 'https' -or !$url.IsDefaultPort -or $url.UserInfo -or $url.Fragment -or $url.Query -or ($url.Host -notin $hosts -and $url.Host -notlike '*.itch.io' -and $url.Host -notlike '*.itch.zone')) {
+              throw 'Use a public studio, Neon, GitHub release or itch.io link.'
+          }
+          try { Invoke-WebRequest -Uri $url -OutFile 'game.zip' -MaximumRedirection 5 -TimeoutSec 180 }
+          catch { throw 'Could not download the public ZIP.' }
+          if ((Get-FileHash 'game.zip' -Algorithm SHA256).Hash -ne $env:RELEASE_SHA) { throw 'Release SHA-256 mismatch.' }
+          Write-Host 'Verified release ZIP.'
+      - name: Test local boot, private guest room and offline practice
+        shell: pwsh
+        env:
+          RELEASE_SHA: ${{ inputs.sha256 }}
+        run: |
+          & {
+          # IRL 0.10.4 Windows guest build. Windows PowerShell 5.1 or PowerShell 7.
+          # Supply the release SHA-256 from the studio; a mismatched build won't run.
+          [CmdletBinding()]
+          param(
+              [Parameter(Mandatory=$true)][string]$Archive,
+              [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
+              [string]$ReportDirectory = (Join-Path (Get-Location) ('IRL-smoke-' + [guid]::NewGuid().ToString('N'))),
+              [switch]$AllowSoftware
+          )
+          $ErrorActionPreference = 'Stop'
+          if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+              throw 'Use a 64-bit PowerShell session on Windows x64.'
+          }
+          $zip = (Get-Item -LiteralPath $Archive).FullName
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $Sha256) { throw 'Release SHA-256 mismatch.' }
+          Write-Host 'PASS release SHA-256'
+          $results = (New-Item -ItemType Directory -Path $ReportDirectory).FullName
+          $temp = Join-Path ([IO.Path]::GetTempPath()) ('IRL-test-' + [guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($temp)
+          try {
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              [IO.Compression.ZipFile]::ExtractToDirectory($zip, $temp)
+              $exe = Join-Path $temp 'IRL\IRL.exe'
+              $pe = [IO.BinaryReader]::new([IO.File]::OpenRead($exe))
+              try {
+                  $pe.BaseStream.Position = 60
+                  $pe.BaseStream.Position = $pe.ReadInt32()
+                  if ($pe.ReadUInt32() -ne 0x4550 -or $pe.ReadUInt16() -ne 0x8664) { throw 'Expected Windows x64 IRL.exe.' }
+              } finally { $pe.Dispose() }
+              Write-Host 'PASS x64 executable'
+              $worker = @'
+          // No external modules. IRL ships its own Node runtime. Only attach to the new
+          // app's temporary profile, never another browser or an existing IRL session.
+          const {spawn}=require('node:child_process')
+          const {join}=require('node:path')
+          const {setTimeout:wait}=require('node:timers/promises')
+          const fs=require('node:fs/promises')
+          const [profile,out,backend]=process.argv.slice(2)
+          const env={...process.env}
+          delete env.ELECTRON_RUN_AS_NODE
+          const report={version:'0.10.4',os:process.platform,arch:process.arch,backend,passed:[],ok:false}
+          let stage='boot',fault,app,ws,closed=false,seq=0,origin
+          const pending=new Map(),links=[]
+          function check(ok,msg){if(!ok)throw new Error(msg)}
+          function passed(next){report.passed.push(stage);console.log('PASS',stage);stage=next}
+          async function until(fn,ms=18000){
+           const deadline=Date.now()+ms
+           do{
+             if(fault)throw fault
+             const ready=await fn()
+             if(ready)return ready
+             await wait(70)
+           }while(Date.now()<deadline)
+           throw Error('timeout')
+          }
+          function send(method,params={}){
+           return new Promise((resolve,reject)=>{
+             const id=++seq
+             const timer=setTimeout(()=>{pending.delete(id);reject(Error('command timeout'))},13000)
+             pending.set(id,r=>{clearTimeout(timer);r.error?reject(Error(method)):resolve(r.result)})
+             ws.send(JSON.stringify({id,method,params}))
+           })
+          }
+          async function js(expression){
+           const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true})
+           check(!r.exceptionDetails,'page expression')
+           return r.result.value
+          }
+          function observe({id,result,error,method,params:p}){
+           if(id){pending.get(id)?.({result,error});pending.delete(id);return}
+           if(method==='Runtime.exceptionThrown'||method==='Inspector.targetCrashed')throw Error('renderer')
+           if(method==='Network.webSocketCreated'){
+             const u=new URL(p.url)
+             check(u.origin===origin.replace('http:','ws:')&&u.pathname===['/online','/ws'][links.length],'unexpected connection')
+             links.push({id:p.requestId})
+           }
+           const s=links.find(s=>s.id===p?.requestId)
+           if(!s)return
+           if(method==='Network.webSocketClosed')s.closed=true
+           if(!['Network.webSocketFrameSent','Network.webSocketFrameReceived'].includes(method))return
+           const m=JSON.parse(p.response.payloadData)
+           if(method.endsWith('Sent')){
+             if(m.type==='leave')s.left=true
+             if(m.type==='join'){
+               check(m.mode===(s===links[0]?'create':'practice')&&!m.google&&!m.native&&!m.ticket&&!m.epicTicket,'guest')
+               s.joined=true
+             }
+             return
+           }
+           if(m.type==='error')throw Error('server')
+           // Never store or log socket frames, codes, profile paths or tokens.
+           if(m.type==='welcome')s.guest=m.verified===false
+           if(m.type==='room')s.room=m.mode==='private'&&!m.ranked&&m.oneTake&&m.size===3&&
+             m.members.length===1&&!m.members[0].verified&&m.members[0].hero==='sketch'&&/^[A-Z2-9]{6}$/.test(m.code)
+           if(m.type==='state'){
+             const people=m.game.players
+             s.bots=people.filter(p=>p.bot).length
+             const runner=people.find(p=>!p.bot)
+             if(runner&&people.length===3)s.actor={hero:runner.hero,x:runner.x,z:runner.z,on:runner.on,vy:runner.vy}
+           }
+          }
+          async function attach(){
+           const args=['--user-data-dir='+profile,'--escape-isolated','--escape-smoke','--mute-audio',
+             '--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',
+             '--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows','--disable-background-timer-throttling']
+           if(backend==='fallback-allowed')args.push('--enable-unsafe-swiftshader')
+           app=spawn(process.execPath,args,{env,stdio:'ignore'})
+           app.on('error',()=>fault=Error('launch'))
+           app.on('exit',()=>{closed=true;fault=Error('exit')})
+           const port=await until(async()=>Number((await fs.readFile(join(profile,'DevToolsActivePort'),'utf8').catch(()=>'' )).split('\n')[0]),35000)
+           check(port>0&&port<65536,'port')
+           const page=await until(async()=>{
+             const res=await fetch('http://127.0.0.1:'+port+'/json/list',{redirect:'error',signal:AbortSignal.timeout(4000)})
+             return (await res.json()).find(t=>t.type==='page'&&/^http:\/\/127\.0\.0\.1:\d+\/$/.test(t.url))
+           })
+           origin=new URL(page.url).origin
+           const url=new URL(page.webSocketDebuggerUrl)
+           check(url.origin==='ws://127.0.0.1:'+port,'loopback')
+           ws=new WebSocket(url)
+           ws.onerror=()=>fault=Error('socket')
+           ws.onmessage=e=>{try{observe(JSON.parse(e.data))}catch(e){fault=e}}
+           await until(()=>ws.readyState===WebSocket.OPEN)
+           await send('Runtime.enable')
+           await send('Network.enable')
+           await send('Page.enable')
+           await send('Emulation.setFocusEmulationEnabled',{enabled:true})
+          }
+          const button=key=>'document.querySelector(\'[data-do="'+key+'"]\')'
+          async function click(key){
+           const q=button(key)
+           await until(()=>js(q+'?.getClientRects().length && !'+q+'.disabled'))
+           await js(q+'.click()')
+          }
+          async function key(code,key,n,down){
+           await send('Input.dispatchKeyEvent',{type:down?'keyDown':'keyUp',code,key,windowsVirtualKeyCode:n})
+          }
+          async function screenshot(name){
+           check(!links.some(s=>s===links[0]&&!s.closed),'private screen')
+           await wait(350)
+           const {data}=await send('Page.captureScreenshot',{format:'png',fromSurface:true})
+           const png=Buffer.from(data,'base64')
+           check(png.readUInt32BE(0)===0x89504e47&&png.length>15000,'empty image')
+           await fs.writeFile(join(out,name+'.png'),png)
+          }
+          async function exitRoom(index){
+           const s=links[index]
+           if(index===1){
+             await key('Escape','Escape',27,true);await key('Escape','Escape',27,false)
+           }
+           await click('leave')
+           if(index===1)await click('confirm')
+           await until(()=>s.closed&&s.left)
+           await until(()=>js('!!document.querySelector(".home")&&!sessionStorage.escapeResume&&!sessionStorage.irlGuest'))
+          }
+          async function test(){
+           await attach()
+           await until(()=>js('!!document.querySelector(".home")&&!document.getElementById("boot")'),45000)
+           report.webgl2=await js('!!document.getElementById("mount").getContext("webgl2") && typeof window.irlVoice==="undefined" && typeof require==="undefined"');check(report.webgl2,'graphics')
+           const health=await js('fetch("/health").then(r=>r.json()).then(h=>h.ok&&!h.steam&&h.version==="0.10.4")')
+           check(health&&await js('/offline practice/i.test('+button('practice')+'.textContent)'),'guest build')
+           await screenshot('01-title')
+           passed('88 runners and search')
+           await click('private')
+           await click('create')
+           const count=await js(`(()=>{
+             const ids=new Set()
+             for(const b of document.querySelectorAll('.castPages [aria-current]')){
+               document.querySelector('[data-do="'+b.dataset.do+'"]').click()
+               for(const h of document.querySelectorAll('.picker [data-do^="hero-"]'))ids.add(h.dataset.do)
+             }
+             for(const [id,value] of [['castSearch','Sketch'],['nickname','Guest Coral'],['size','3']]){
+               const el=document.getElementById(id)
+               el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}))
+             }
+             return ids.size
+           })()`)
+           check(count===88,'roster');report.runners=count
+           await click('hero-sketch')
+           check(await js('document.querySelector(".heroName h1").textContent.toLowerCase()==="sketch"'),'selection')
+           await screenshot('02-roster')
+           passed('live private guest')
+           check(await js('document.getElementById("launch").textContent.trim()==="Create room"'),'private only')
+           await click('launch')
+           await until(()=>links[0]?.joined&&links[0].guest&&links[0].room)
+           check(await js('/^Room [A-Z2-9]{6}$/.test(document.querySelector("#modal h2").textContent.trim())'),'room header')
+           report.privateGuest=true;passed('private leave')
+           await exitRoom(0)
+           passed('offline practice')
+           await click('practice')
+           await click('launch')
+           const solo=await until(()=>links[1]?.actor&&links[1])
+           check(solo.joined&&solo.guest&&solo.bots===2&&solo.actor.hero==='sketch'&&links[0].closed,'practice state')
+           await until(()=>js('document.getElementById("zone")?.textContent==="Palm Parade"'))
+           if(await js('!!'+button('skip')+'?.getClientRects().length'))await click('skip')
+           await until(()=>js('!document.getElementById("film")?.getClientRects().length'))
+           await until(()=>solo.actor.on)
+           report.bots=solo.bots;passed('keyboard movement')
+           await wait(250)
+           const start=solo.actor
+           await key('KeyW','w',87,true)
+           try{await until(()=>Math.hypot(solo.actor.x-start.x,solo.actor.z-start.z)>.45,5000)}
+           finally{await key('KeyW','w',87,false)}
+           report.moved=true;await screenshot('03-practice')
+           passed('practice leave')
+           await exitRoom(1)
+           check(!fault&&links.length===2,'connection')
+           passed('shutdown')
+          }
+          async function main(){
+           try{
+             await test()
+             await send('Page.close').catch(()=>{})
+             for(let i=0;i<50&&!closed;i++)await wait(100)
+             check(closed,'shutdown')
+             report.ok=true
+             passed('done')
+           }catch(e){
+             report.failed=stage
+             // Only print a fixed stage name. Exception text may include session details.
+             console.error('FAILED',stage)
+             process.exitCode=1
+           }finally{
+             if(!closed&&ws?.readyState===1){
+               await js('document.querySelector(\'[data-do="leave"]\')?.click();document.querySelector(\'[data-do="confirm"]\')?.click()').catch(()=>{})
+               await send('Page.close').catch(()=>{})
+             }
+             ws?.close()
+             if(!closed)app?.kill()
+             await fs.writeFile(join(out,'report.json'),JSON.stringify(report,null,2))
+           }
+          }
+          main().catch(()=>{console.error('Local test failed');process.exitCode=1})
+          '@
+              [IO.File]::WriteAllText((Join-Path $temp 'check.cjs'), $worker)
+              $backend = if ($AllowSoftware) { 'fallback-allowed' } else { 'default' }
+              $profile = Join-Path $temp 'profile'
+              [void][IO.Directory]::CreateDirectory($profile)
+              $info = [Diagnostics.ProcessStartInfo]::new()
+              $info.FileName = $exe
+              $info.WorkingDirectory = $temp
+              $info.Arguments = 'check.cjs "' + $profile + '" "' + $results + '" ' + $backend
+              $info.UseShellExecute = $false
+              $info.CreateNoWindow = $true
+              # Use IRL's embedded runtime solely for this local driver. The actual game
+              # launches normally with its own fresh profile and no inherited secrets.
+              $info.EnvironmentVariables.Clear()
+              foreach ($key in 'SystemRoot','WinDir','ComSpec','SystemDrive','Path','PATHEXT','ProgramFiles','ProgramFiles(x86)','ProgramW6432','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS','USERPROFILE','HOMEDRIVE','HOMEPATH','LOCALAPPDATA','APPDATA','TEMP','TMP') {
+                  $value = [Environment]::GetEnvironmentVariable($key)
+                  if ($value) { $info.EnvironmentVariables[$key] = $value }
+              }
+              $info.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1'
+              $process = [Diagnostics.Process]::Start($info)
+              try {
+                  if (!$process.WaitForExit(210000)) {
+                      & "$env:SystemRoot\System32\taskkill.exe" /PID $process.Id /T /F | Out-Null
+                      throw 'Test process exceeded 210 seconds.'
+                  }
+                  $record = Get-Content -LiteralPath (Join-Path $results 'report.json') -Raw | ConvertFrom-Json
+                  foreach ($step in $record.passed) { Write-Host ('PASS ' + $step) }
+                  if ($process.ExitCode -ne 0 -or !$record.ok -or $record.os -ne 'win32' -or $record.arch -ne 'x64') {
+                      throw ('Failed at ' + $record.failed)
+                  }
+                  Write-Host 'PASS Windows x64 guest. See report.json and three PNGs in the report directory.'
+              } finally { $process.Dispose() }
+          } finally {
+              for ($i=0; $i -lt 10 -and (Test-Path -LiteralPath $temp); $i++) {
+                  try { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction Stop }
+                  catch { if ($i -eq 9) { throw 'Temporary app cleanup failed.' }; Start-Sleep -Milliseconds 600 }
+              }
+          }
+          } -Archive game.zip -Sha256 $env:RELEASE_SHA -ReportDirectory 'IRL-smoke' -AllowSoftware
+      - name: Summarize checks without credentials or images
+        if: always()
+        shell: pwsh
+        run: |
+          '### IRL guest test on Windows x64' >> $env:GITHUB_STEP_SUMMARY
+          if (Test-Path -LiteralPath 'IRL-smoke/report.json') {
+              $r = Get-Content 'IRL-smoke/report.json' -Raw | ConvertFrom-Json
+              foreach ($step in $r.passed) { "- Passed $step" >> $env:GITHUB_STEP_SUMMARY }
+              if (!$r.ok) { "- Failed $($r.failed)" >> $env:GITHUB_STEP_SUMMARY }
+              'Screenshots are temporary and stay on the runner.' >> $env:GITHUB_STEP_SUMMARY
+          } else { 'Test could not produce a report.' >> $env:GITHUB_STEP_SUMMARY }
